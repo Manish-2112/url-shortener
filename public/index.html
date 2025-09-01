@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+    <title>URL Shortener</title>
+    <style>
+      body { font: 16px/1.4 system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial; max-width: 720px; margin: 48px auto; padding: 0 16px; }
+      form, .card { border: 1px solid #ddd; border-radius: 12px; padding: 16px; margin: 12px 0; }
+      input, button { font: inherit; padding: 10px 12px; }
+      input { width: 100%; box-sizing: border-box; }
+      button { cursor: pointer; }
+      code { background: #f6f6f6; padding: 2px 4px; border-radius: 6px; }
+    </style>
+  </head>
+  <body>
+    <h1>URL Shortener</h1>
+
+    <form id="create">
+      <label>Long URL</label>
+      <input id="longUrl" type="url" placeholder="https://example.com/article" required />
+      <div style="display:flex; gap:8px; margin-top:12px;">
+        <input id="custom" placeholder="optional custom code (e.g. my-link)" pattern="[a-z0-9-]{4,20}"/>
+        <button type="submit">Create</button>
+      </div>
+      <small>Custom code: 4–20 chars, lowercase, numbers, hyphens.</small>
+    </form>
+
+    <div id="result" class="card" style="display:none;"></div>
+
+    <div class="card">
+      <button id="refresh">Refresh latest 10</button>
+      <ul id="list"></ul>
+    </div>
+
+    <script>
+      const apiBase = location.origin + "/api/links";
+      const form = document.getElementById("create");
+      const resBox = document.getElementById("result");
+      const list = document.getElementById("list");
+      const refreshBtn = document.getElementById("refresh");
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const longUrl = document.getElementById("longUrl").value.trim();
+        const shortCode = document.getElementById("custom").value.trim() || undefined;
+
+        const r = await fetch(apiBase, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(shortCode ? { longUrl, shortCode } : { longUrl }),
+        });
+
+        const data = await r.json();
+        if (!r.ok) {
+          resBox.style.display = "block";
+          resBox.innerHTML = `<b>Error:</b> <code>${data.error || r.statusText}</code>`;
+          return;
+        }
+
+        const shortUrl = `${location.origin}/${data.shortCode}`;
+        resBox.style.display = "block";
+        resBox.innerHTML = `
+          <div><b>Short URL:</b> <a href="${shortUrl}" target="_blank">${shortUrl}</a></div>
+          <div><b>Clicks:</b> ${data.clicks}</div>
+          <div><b>Long URL:</b> <code>${data.longUrl}</code></div>
+        `;
+        form.reset();
+        refresh();
+      });
+
+      async function refresh() {
+        const r = await fetch(apiBase + "?limit=10");
+        if (!r.ok) return;
+        const items = await r.json();
+        list.innerHTML = items.map(x => {
+          const shortUrl = `${location.origin}/${x.shortCode}`;
+          return `<li>
+            <a href="${shortUrl}" target="_blank">${shortUrl}</a>
+            &nbsp;—&nbsp;<code>${x.longUrl}</code>
+            &nbsp;(${x.clicks} clicks)
+          </li>`;
+        }).join("");
+      }
+
+      refreshBtn.addEventListener("click", refresh);
+      refresh();
+    </script>
+  </body>
+</html>
