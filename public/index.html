@@ -11,6 +11,8 @@
       input { width: 100%; box-sizing: border-box; }
       button { cursor: pointer; }
       code { background: #f6f6f6; padding: 2px 4px; border-radius: 6px; }
+      small.muted { color:#666 }
+      .pill { display:inline-block; font-size:12px; padding:2px 8px; border-radius:999px; background:#f2f2f2; margin-left:8px; }
     </style>
   </head>
   <body>
@@ -23,13 +25,16 @@
         <input id="custom" placeholder="optional custom code (e.g. my-link)" pattern="[a-z0-9-]{4,20}"/>
         <button type="submit">Create</button>
       </div>
-      <small>Custom code: 4–20 chars, lowercase, numbers, hyphens.</small>
+      <small class="muted">Custom code: 4–20 chars, lowercase, numbers, hyphens.</small>
     </form>
 
     <div id="result" class="card" style="display:none;"></div>
 
     <div class="card">
-      <button id="refresh">Refresh latest 10</button>
+      <div style="display:flex; align-items:center; gap:12px;">
+        <button id="refresh">Refresh latest 10</button>
+        <span class="pill">live via SSE</span>
+      </div>
       <ul id="list"></ul>
     </div>
 
@@ -40,6 +45,53 @@
       const list = document.getElementById("list");
       const refreshBtn = document.getElementById("refresh");
 
+      // --- SSE manager -------------------------------------------------------
+      const streams = new Map(); // key -> EventSource
+
+      function sanitizeId(txt) { return String(txt).replace(/[^a-z0-9-]/g, '_'); }
+
+      function subscribeTo(code, el, keyPrefix = 'list') {
+        const key = `${keyPrefix}:${code}`;
+        // close existing stream for this key if any
+        if (streams.has(key)) {
+          try { streams.get(key).close(); } catch {}
+          streams.delete(key);
+        }
+        if (!('EventSource' in window)) {
+          // fallback: poll every 3s if SSE unsupported
+          const timer = setInterval(async () => {
+            const r = await fetch(`${apiBase}/${code}`, { cache: 'no-store' });
+            if (r.ok) {
+              const data = await r.json();
+              el.textContent = data.clicks;
+            }
+          }, 3000);
+          streams.set(key, { close: () => clearInterval(timer) });
+          return;
+        }
+        const es = new EventSource(`/api/links/${code}/stream`);
+        es.onmessage = (e) => {
+          try {
+            const data = JSON.parse(e.data); // { type: 'init'|'update', clicks, at? }
+            el.textContent = data.clicks;
+          } catch {}
+        };
+        es.onerror = () => {
+          // Browser auto-reconnects; keep quiet or add a small UI badge if desired.
+        };
+        streams.set(key, es);
+      }
+
+      function closeAll(prefix = '') {
+        for (const [key, es] of streams.entries()) {
+          if (!prefix || key.startsWith(prefix)) {
+            try { es.close?.(); } catch {}
+            streams.delete(key);
+          }
+        }
+      }
+      // -----------------------------------------------------------------------
+
       form.addEventListener("submit", async (e) => {
         e.preventDefault();
         const longUrl = document.getElementById("longUrl").value.trim();
@@ -48,6 +100,7 @@
         const r = await fetch(apiBase, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
+          cache: "no-store",
           body: JSON.stringify(shortCode ? { longUrl, shortCode } : { longUrl }),
         });
 
@@ -59,28 +112,45 @@
         }
 
         const shortUrl = `${location.origin}/${data.shortCode}`;
+        const liveId = `res-clicks-${sanitizeId(data.shortCode)}`;
         resBox.style.display = "block";
         resBox.innerHTML = `
-          <div><b>Short URL:</b> <a href="${shortUrl}" target="_blank">${shortUrl}</a></div>
-          <div><b>Clicks:</b> ${data.clicks}</div>
+          <div><b>Short URL:</b> <a href="${shortUrl}" target="_blank" rel="noopener">${shortUrl}</a></div>
+          <div><b>Clicks:</b> <span id="${liveId}">${data.clicks}</span> <span class="pill">live</span></div>
           <div><b>Long URL:</b> <code>${data.longUrl}</code></div>
         `;
+
+        // 🔴 live update this newly created link
+        const resClicksEl = document.getElementById(liveId);
+        subscribeTo(data.shortCode, resClicksEl, 'result');
+
         form.reset();
-        refresh();
+        refresh(); // also update the latest 10 list
       });
 
       async function refresh() {
-        const r = await fetch(apiBase + "?limit=10");
+        // close all existing list streams before rebuilding list
+        closeAll('list:');
+
+        const r = await fetch(apiBase + "?limit=10", { cache: "no-store" });
         if (!r.ok) return;
         const items = await r.json();
+
         list.innerHTML = items.map(x => {
           const shortUrl = `${location.origin}/${x.shortCode}`;
+          const id = `clicks-${sanitizeId(x.shortCode)}`;
           return `<li>
-            <a href="${shortUrl}" target="_blank">${shortUrl}</a>
+            <a href="${shortUrl}" target="_blank" rel="noopener">${shortUrl}</a>
             &nbsp;—&nbsp;<code>${x.longUrl}</code>
-            &nbsp;(${x.clicks} clicks)
+            &nbsp;(<span id="${id}">${x.clicks}</span> clicks)
           </li>`;
         }).join("");
+
+        // attach SSE streams for each item to keep them live
+        for (const x of items) {
+          const el = document.getElementById(`clicks-${sanitizeId(x.shortCode)}`);
+          if (el) subscribeTo(x.shortCode, el, 'list');
+        }
       }
 
       refreshBtn.addEventListener("click", refresh);
