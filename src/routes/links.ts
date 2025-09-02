@@ -4,16 +4,21 @@ import { Link } from '../models/Link';
 import { ClickEvent } from '../models/ClickEvent';
 import { generateShortCode } from '../services/shortCode';
 import type { PipelineStage } from 'mongoose';
+import { bus, channel } from '../realtime'; // 🔔 SSE pub/sub
 
 const router = Router();
 
+// -----------------------------
 // Validation
+// -----------------------------
 const createLinkSchema = z.object({
   longUrl: z.string().url(),
   shortCode: z.string().regex(/^[a-z0-9-]{4,20}$/).optional(),
 });
 
+// -----------------------------
 // Helpers
+// -----------------------------
 async function generateUniqueShortCode(len = 6, attempts = 5): Promise<string> {
   for (let i = 0; i < attempts; i++) {
     const code = generateShortCode(len);
@@ -26,7 +31,10 @@ async function generateUniqueShortCode(len = 6, attempts = 5): Promise<string> {
   throw new Error('Failed to generate unique short code');
 }
 
+// -----------------------------
 // LIST (keep above param routes)
+// GET /api/links?limit=&skip=
+// -----------------------------
 router.get('/', async (req, res) => {
   const limit = Math.min(parseInt(String(req.query.limit ?? '20'), 10) || 20, 100);
   const skip = parseInt(String(req.query.skip ?? '0'), 10) || 0;
@@ -41,7 +49,10 @@ router.get('/', async (req, res) => {
   );
 });
 
-// CREATE (honor custom slug if provided)
+// -----------------------------
+// CREATE
+// POST /api/links
+// -----------------------------
 router.post('/', async (req, res) => {
   try {
     const parsed = createLinkSchema.safeParse(req.body);
@@ -49,7 +60,6 @@ router.post('/', async (req, res) => {
 
     const { longUrl, shortCode: custom } = parsed.data;
 
-    // If custom is provided: ensure not taken, then use it and return.
     if (custom) {
       const clash = await Link.exists({ shortCode: custom });
       if (clash) return res.status(409).json({ error: 'shortCode already exists' });
@@ -59,7 +69,6 @@ router.post('/', async (req, res) => {
         .json({ shortCode: doc.shortCode, longUrl: doc.longUrl, clicks: doc.clicks });
     }
 
-    // Otherwise generate a unique code
     const generated = await generateUniqueShortCode();
     const doc = await Link.create({ shortCode: generated, longUrl, clicks: 0 });
     return res
@@ -72,15 +81,22 @@ router.post('/', async (req, res) => {
   }
 });
 
-// DETAILS
+// -----------------------------
+// DETAILS (JSON)
+// GET /api/links/:shortCode
+// -----------------------------
 router.get('/:shortCode', async (req, res) => {
   const { shortCode } = req.params;
   const link = await Link.findOne({ shortCode }).lean();
   if (!link) return res.status(404).json({ error: 'Not found' });
+  res.set('Cache-Control', 'no-store');
   res.json({ shortCode: link.shortCode, longUrl: link.longUrl, clicks: link.clicks });
 });
 
-// ANALYTICS
+// -----------------------------
+// ANALYTICS (time series)
+// GET /api/links/:shortCode/analytics?range=7d
+// -----------------------------
 router.get('/:shortCode/analytics', async (req, res) => {
   const { shortCode } = req.params;
   const range = (req.query.range as string) || '7d';
@@ -97,16 +113,85 @@ router.get('/:shortCode/analytics', async (req, res) => {
   ];
 
   const series = await ClickEvent.aggregate(pipeline);
+  res.set('Cache-Control', 'no-store');
   res.json({ shortCode: req.params.shortCode, range: `${days}d`, series });
 });
 
-// DELETE
-router.delete('/:shortCode', async (req, res) => {
+// -----------------------------
+// SSE STREAM (live clicks)
+// GET /api/links/:shortCode/stream
+// -----------------------------
+router.get('/:shortCode/stream', async (req, res) => {
   const { shortCode } = req.params;
-  const link = await Link.findOneAndDelete({ shortCode });
-  if (!link) return res.status(404).json({ error: 'Not found' });
-  await ClickEvent.deleteMany({ shortCode });
-  res.status(204).send();
+
+  // SSE headers
+  res.set({
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache, no-transform',
+    'Connection': 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  (res as any).flushHeaders?.();
+
+  // Initial snapshot
+  const doc = await Link.findOne({ shortCode }, { clicks: 1 }).lean();
+  res.write(`data: ${JSON.stringify({ type: 'init', clicks: doc?.clicks ?? 0 })}\n\n`);
+
+  // Listener for updates
+  const onUpdate = (payload: any) => {
+    res.write(`data: ${JSON.stringify({ type: 'update', ...payload })}\n\n`);
+  };
+  bus.on(channel(shortCode), onUpdate);
+
+  // Keepalive (avoid proxy timeouts)
+  const ping = setInterval(() => res.write(': ping\n\n'), 25_000);
+
+  // Cleanup
+  req.on('close', () => {
+    clearInterval(ping);
+    bus.off(channel(shortCode), onUpdate);
+    res.end();
+  });
 });
 
+// -----------------------------
+// REDIRECT + CLICK TRACKING + BROADCAST
+// GET /api/links/go/:shortCode  (choose any base you prefer)
+// -----------------------------
+router.get('/go/:shortCode', async (req, res) => {
+  const { shortCode } = req.params;
+
+  const updated = await Link.findOneAndUpdate(
+    { shortCode },
+    { $inc: { clicks: 1 } },
+    { new: true }
+  );
+
+  if (!updated) return res.status(404).send('Not found');
+
+  // Record granular click (optional but useful for analytics)
+  try {
+    await ClickEvent.create({
+      shortCode,
+      ts: new Date(),
+      ua: req.get('user-agent') ?? '',
+      ref: req.get('referer') ?? '',
+      // ipHash: ... // add if you implement hashing
+    });
+  } catch (e) {
+    // don't block redirect on analytics write
+    console.warn('ClickEvent create failed:', (e as Error).message);
+  }
+
+  // 🔔 Notify all SSE subscribers about new count
+  bus.emit(channel(shortCode), {
+    clicks: updated.clicks,
+    at: new Date().toISOString(),
+  });
+
+  // 302 to destination
+  return res.redirect(302, updated.longUrl);
+});
+
+// -----------------------------
 export default router;
